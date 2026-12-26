@@ -1,93 +1,85 @@
-// Boost X entry for make.fun, authored in-session.
-//
-// What this program does, start to finish:
-//   1. Loads POSTS.json from the same folder as this file.
-//   2. Checks the list strictly: 1..4 entries, every entry a string
-//      pointing at an X/Twitter status, all four from one handle,
-//      and no status id repeated.
-//   3. Emits {"posts": [...]} as pretty JSON (trailing newline) into
-//      $MAKEFUN_OUTPUT_DIR, or /output when that variable is unset,
-//      creating the folder first if it does not exist yet.
-//   4. Echoes the validated URLs to stdout, one per line.
-//
-// Node standard library only. No network access, no randomness, no
-// clock reads, so identical input always yields identical output.
+// Boost X entry: validate the recorded post URLs and emit them as JSON.
+// Deterministic and offline by design; only Node's standard library is used.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-type PostRef = {
-  url: string;
-  handle: string; // lowercased, for comparison
-  id: string;
-};
+const here = dirname(fileURLToPath(import.meta.url));
+const sourcePath = join(here, "POSTS.json");
 
-// Accept x.com and twitter.com, with an optional www. or mobile.
-// subdomain. Handles are word characters; status ids are digits.
-const STATUS_URL =
-  /^https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/([A-Za-z0-9_]+)\/status\/([0-9]+)$/;
+// https://x.com/<handle>/status/<digits>, with www./mobile. prefixes and
+// twitter.com accepted as equivalent spellings of the same post URL.
+const POST_URL = /^https:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/([A-Za-z0-9_]+)\/status\/(\d+)\/?$/;
 
-function parsePost(value: unknown, index: number): PostRef {
-  if (typeof value !== "string") {
-    throw new Error(`posts[${index}] is not a string`);
-  }
-  const match = STATUS_URL.exec(value);
-  if (match === null) {
-    throw new Error(`posts[${index}] is not an X status URL: ${value}`);
-  }
-  return { url: value, handle: match[1].toLowerCase(), id: match[2] };
+function fail(message: string): never {
+  throw new Error(`invalid POSTS.json: ${message}`);
 }
 
-function loadPosts(): PostRef[] {
-  const here = fileURLToPath(new URL(".", import.meta.url));
-  const raw: unknown = JSON.parse(readFileSync(join(here, "POSTS.json"), "utf8"));
-
-  if (typeof raw !== "object" || raw === null || !("posts" in raw)) {
-    throw new Error('POSTS.json must be an object with a "posts" array');
-  }
-  const list: unknown = (raw as { posts: unknown }).posts;
-  if (!Array.isArray(list)) {
-    throw new Error('"posts" in POSTS.json must be an array');
-  }
-  if (list.length < 1 || list.length > 4) {
-    throw new Error(
-      `"posts" must contain between 1 and 4 URLs, got ${list.length}`,
-    );
+function loadPosts(): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(sourcePath, "utf8"));
+  } catch (err) {
+    fail(`cannot read or parse POSTS.json (${(err as Error).message})`);
   }
 
-  const refs = list.map((value, index) => parsePost(value, index));
-
-  const firstHandle = refs[0].handle;
-  for (const ref of refs) {
-    if (ref.handle !== firstHandle) {
-      throw new Error(
-        `all posts must come from one account, saw @${firstHandle} and @${ref.handle}`,
-      );
-    }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    fail("top level must be an object");
+  }
+  const posts = (parsed as { posts?: unknown }).posts;
+  if (!Array.isArray(posts)) {
+    fail('"posts" must be an array');
+  }
+  if (posts.length < 1 || posts.length > 4) {
+    fail(`expected between 1 and 4 posts, found ${posts.length}`);
   }
 
   const seenIds = new Set<string>();
-  for (const ref of refs) {
-    if (seenIds.has(ref.id)) {
-      throw new Error(`duplicate post id: ${ref.id}`);
+  let expectedHandle: string | null = null;
+
+  for (const entry of posts) {
+    if (typeof entry !== "string") {
+      fail("every post entry must be a string");
     }
-    seenIds.add(ref.id);
+    const match = POST_URL.exec(entry);
+    if (!match) {
+      fail(`not an X post URL: ${entry}`);
+    }
+    const [, handle, id] = match;
+
+    // X handles are at most 15 characters; anything longer cannot be a
+    // real account, so treat it as a malformed entry.
+    if (handle.length > 15) {
+      fail(`handle @${handle} exceeds the 15 character limit`);
+    }
+
+    const folded = handle.toLowerCase();
+    if (expectedHandle === null) {
+      expectedHandle = folded;
+    } else if (folded !== expectedHandle) {
+      fail(`all posts must share one handle, saw @${expectedHandle} and @${folded}`);
+    }
+
+    if (seenIds.has(id)) {
+      fail(`duplicate post id ${id}`);
+    }
+    seenIds.add(id);
   }
 
-  return refs;
+  return posts as string[];
 }
 
 function main(): void {
-  const refs = loadPosts();
-  const urls = refs.map((ref) => ref.url);
+  const posts = loadPosts();
 
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-  mkdirSync(outputDir, { recursive: true });
-  const payload = JSON.stringify({ posts: urls }, null, 2) + "\n";
-  writeFileSync(join(outputDir, "posts.json"), payload, "utf8");
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR
+    ? resolve(process.env.MAKEFUN_OUTPUT_DIR)
+    : "/output";
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "posts.json"), JSON.stringify({ posts }, null, 2) + "\n", "utf8");
 
-  for (const url of urls) {
+  for (const url of posts) {
     console.log(url);
   }
 }
